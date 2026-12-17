@@ -2,12 +2,12 @@ import { timingSafeEqual } from 'node:crypto';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
-const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
-const KEY = () => process.env.ANTHROPIC_API_KEY || '';
+const MODEL = process.env.OPENAI_MODEL || 'gpt-6.1-terra';
+const KEY = () => process.env.OPENAI_API_KEY || '';
 const CODE = () => process.env.HOTSEAT_ACCESS_CODE || '';
 const ready = () => !!KEY() && !!CODE();
 const json = (body,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'no-store'}});
-export function GET(){return json({available:ready(),protected:!!CODE(),message:ready()?'Claude is ready.':'AI is not configured. Set ANTHROPIC_API_KEY and HOTSEAT_ACCESS_CODE on the server.'});}
+export function GET(){return json({available:ready(),protected:!!CODE(),message:ready()?'OpenAI is ready.':'AI is not configured. Set OPENAI_API_KEY and HOTSEAT_ACCESS_CODE on the server.'});}
 const text=(v,n)=>typeof v==='string'?v.slice(0,n):'';
 const docs=v=>Array.isArray(v)?v.slice(0,12).map(x=>({kind:text(x?.kind,50),name:text(x?.name,250),text:text(x?.text,14000)})):[];
 const strings=(v,n,m)=>Array.isArray(v)?v.slice(0,n).map(x=>text(x,m)):[];
@@ -19,7 +19,7 @@ const instructions={
 // Simple per-instance throttling; use provider spend limits for a deployed public app.
 let lastCalls=[];
 export async function POST(request){
- if(!ready())return json({error:'Claude is not configured on this server.'},503);
+ if(!ready())return json({error:'OpenAI is not configured on this server.'},503);
  const supplied=request.headers.get('x-hotseat-access')||'';const a=Buffer.from(supplied),b=Buffer.from(CODE());
  if(a.length!==b.length||!timingSafeEqual(a,b))return json({error:'AI access declined. Check your access code.'},403);
  const origin=request.headers.get('origin');if(origin){try{if(new URL(origin).host!==new URL(request.url).host&&new URL(origin).host!==request.headers.get('host'))return json({error:'Request origin not allowed.'},403)}catch{return json({error:'Invalid origin.'},403)}}
@@ -30,6 +30,11 @@ export async function POST(request){
  else if(kind==='feedback'){input={question:text(d.question,3000),postingPoint:text(d.point?.title,300),pointQuote:text(d.point?.quote,1000),timeLimit:Math.min(300,Math.max(30,Number(d.timeLimit)||90)),timeUsed:Math.max(0,Number(d.timeUsed)||0),wordCount:Math.max(0,Number(d.wordCount)||0),speechToTextTranscript:text(d.answer,30000),posting:text(d.posting,16000),documents:docs(d.documents)};if(!input.question||input.speechToTextTranscript.trim().split(/\s+/).length<5)return json({error:'Choose a question and write at least five words.'},400)}
  else input={company:text(d.company,300),role:text(d.role,300),title:text(d.title,300),quote:text(d.quote,1200),research:strings(d.research,12,1000)};
  lastCalls=lastCalls.filter(t=>Date.now()-t<60000);if(lastCalls.length>=12)return json({error:'Too many AI requests. Try again in a minute.'},429);lastCalls.push(Date.now());
- const payload={model:MODEL,max_tokens:kind==='analyze'?16000:kind==='dig'?3500:3500,stream:true,system:instructions[kind],messages:[{role:'user',content:JSON.stringify(input)}],...(kind==='dig'?{tools:[{type:'web_search_20250305',name:'web_search',max_uses:5}]}:{})};
- try{const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'x-api-key':KEY(),'anthropic-version':'2023-06-01','content-type':'application/json'},body:JSON.stringify(payload),signal:request.signal,cache:'no-store'});if(!r.ok){const msg=r.status===429?'Claude rate limit reached. Try again later.':r.status===401||r.status===403?'Claude access declined. Check API key, account permissions and web search settings.':r.status===400?'Claude rejected the request. Check the configured model and web search settings.':r.status===529?'Claude is busy. Try again shortly.':'Claude is unavailable. Try again.';return json({error:msg},r.status===429?429:502)}if(!r.body)return json({error:'No stream returned from Claude.'},502);return new Response(r.body,{headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no'}})}catch{return json({error:'Could not connect to Claude. Please try again.'},502)}
+ const payload={model:MODEL,max_output_tokens:kind==='analyze'?16000:kind==='dig'?6000:5000,stream:true,store:false,instructions:instructions[kind],input:JSON.stringify(input),reasoning:{effort:'low'},...(kind==='dig'?{tools:[{type:'web_search'}],tool_choice:{type:'web_search'},include:['web_search_call.action.sources']}:{text:{format:{type:'json_object'}}})};
+ try{
+  const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{'Authorization':'Bearer '+KEY(),'content-type':'application/json'},body:JSON.stringify(payload),signal:request.signal,cache:'no-store'});
+  if(!r.ok){const msg=r.status===429?'OpenAI rate limit or usage quota reached. Check API billing and try again.':r.status===401||r.status===403?'OpenAI access declined. Check API key and project permissions.':r.status===400||r.status===404?'OpenAI rejected the request. Check the configured model and tool support.':r.status>=500?'OpenAI is temporarily unavailable. Try again shortly.':'OpenAI could not process the request.';return json({error:msg},r.status===429?429:502)}
+  if(!r.body)return json({error:'No stream returned from OpenAI.'},502);
+  return new Response(r.body,{headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no'}});
+ }catch{return json({error:'Could not connect to OpenAI. Please try again.'},502)}
 }
