@@ -48,18 +48,33 @@ function normalizeAnalysis(a){let pts=arr(a.points).filter(p=>p&&str(p.title).tr
 function normalizeFeedback(f){if(!f||!Number.isFinite(Number(f.overall))||!f.scores||RUBRIC.some(k=>!Number.isFinite(Number(f.scores[k]))))throw Error('OpenAI returned incomplete feedback. Please try again.');return {overall:clamp(Math.round(num(f.overall)),1,10),verdict:str(f.verdict),scores:Object.fromEntries(RUBRIC.map(k=>[k,clamp(num(f.scores?.[k]),1,10)])),strengths:arr(f.strengths).map(str).filter(Boolean),improve:arr(f.improve).filter(x=>x&&typeof x==='object').map(x=>({point:str(x.point),how:str(x.how)})),missed:arr(f.missed).map(str).filter(Boolean),better:str(f.better),follow_ups:arr(f.follow_ups).map(str).filter(Boolean)}}
 const endpoint='/api/openai';async function checkAI(){try{if(location.protocol==='file:')throw Error();let r=await fetch(endpoint,{cache:'no-store'});if(!r.ok)throw Error();let c=await r.json();protectedAI=!!c.protected;ai=!!c.available;aiNotice=ai?'OpenAI is ready. AI requests may incur usage costs.':(c.message||'OpenAI is not configured.')}catch{ai=false;aiNotice='OpenAI is unavailable in this static version. Connect the Next.js server to enable AI.'}render();if($('job-dialog').open)renderJob();if($('settings-dialog').open)renderSettings()}
 function docsPayload(){return s.documents.map(d=>({kind:d.kind,name:d.name,text:str(d.text).slice(0,14000)}))}
+function describeAIError(e={},status=0,requestId=''){
+ const clean=v=>String(v??'').replace(/sk-[A-Za-z0-9_*-]+/gi,'[redacted key]').replace(/Bearer\s+\S+/gi,'Bearer [redacted]').replace(/[\r\n\t]+/g,' ').slice(0,480);
+ const code=clean(e.code||e.type||''),param=clean(e.param||''),msg=clean(e.message||'');
+ let hint='';
+ if(/insufficient_quota|billing|usage_limit|quota_exceeded/i.test(code+' '+msg))hint='API credit or spending limit reached. Check OpenAI API billing and project limits.';
+ else if(status===429||/rate_limit|rate limit/i.test(code+' '+msg))hint='API rate limit reached. Retry after a short interval.';
+ else if(status===401||/invalid_api_key|authentication/i.test(code))hint='API key rejected. Check OPENAI_API_KEY in Vercel and redeploy.';
+ else if(/model_not_found|model_not_available|unsupported_model/i.test(code)||/model.*(does not exist|not have access|not available)/i.test(msg))hint='The selected model is unavailable to this API project. Check OPENAI_MODEL and project model permissions.';
+ else if(status===403||/permission|access_denied|forbidden|verification/i.test(code+' '+msg))hint='API project permission denied. Check the key permissions, organization verification and model access.';
+ else if(status>=500||/server_error|overloaded|service_unavailable/i.test(code))hint='OpenAI server error. Retry once; if it persists, check OpenAI status.';
+ else if(/unsupported|invalid|missing_required/i.test(code))hint='OpenAI rejected a request parameter. Check the detail below.';
+ else hint='OpenAI request failed.';
+ return [hint,msg&&msg!==hint?msg:'',code?'Code: '+code:'',param?'Parameter: '+param:'',status?'HTTP '+status:'',requestId?'Request ID: '+clean(requestId):''].filter(Boolean).join(' — ');
+}
 async function ask(kind,data,button,label){
  if(!ai)throw Error(aiNotice);
  if(protectedAI&&!accessCode){accessCode=prompt('Enter the AI access code (not your OpenAI API key):')||'';if(!accessCode)throw Error('AI access was declined.')}
  let r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json',...(accessCode?{'X-Hotseat-Access':accessCode}:{})},body:JSON.stringify({kind,data})});
  if(!r.ok){let msg='OpenAI is unavailable. Try again.';try{msg=(await r.json()).error||msg}catch{}if(r.status===401||r.status===403)accessCode='';throw Error(msg)}
  if(!r.body)throw Error('No response from OpenAI.');
+ const requestId=r.headers.get('x-openai-request-id')||'';
  let reader=r.body.getReader(),decoder=new TextDecoder(),buf='',output='',completed=false,searched=false,searchSources=[];
  function addSource(z){if(z&&safeLink(z.url))searchSources.push({title:str(z.title)||z.url,url:z.url})}
  function collect(item){if(!item)return;if(item.type==='web_search_call'&&item.status==='completed'){searched=true;for(let z of arr(item.action?.sources))addSource(z)}for(let c of arr(item.content))for(let z of arr(c.annotations))if(z.type==='url_citation')addSource(z)}
  function event(line){if(!line.startsWith('data:'))return;let raw=line.slice(5).trim();if(!raw||raw==='[DONE]')return;let v;try{v=JSON.parse(raw)}catch{return}
-  if(v.type==='error'||v.type==='response.failed'){let code=v.code||v.error?.code||v.response?.error?.code||'';throw Error(/rate|quota/i.test(code)?'OpenAI rate limit or usage quota reached. Check billing.':'OpenAI returned an error. Please try again.')}
-  if(v.type==='response.incomplete')throw Error('OpenAI’s answer was incomplete. Please try again with shorter input.');
+  if(v.type==='error'||v.type==='response.failed'||v.type==='response.error'){const e=v.response?.error||v.error||v;throw Error(describeAIError(e,0,requestId))}
+  if(v.type==='response.incomplete'){const why=v.response?.incomplete_details?.reason||'unknown';throw Error('OpenAI’s answer was incomplete ('+why+'). Try again with shorter input. '+(requestId?'Request ID: '+requestId:''))}
   if(v.type==='response.refusal.delta'||v.type==='response.refusal.done')throw Error('OpenAI declined this request. Try rephrasing it.');
   if(v.type==='response.output_text.delta'){output+=str(v.delta);if(button)button.textContent=label+'… '+output.length.toLocaleString()+' chars'}
   if(v.type==='response.output_item.done')collect(v.item);

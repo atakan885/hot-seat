@@ -2,11 +2,25 @@ import { timingSafeEqual } from 'node:crypto';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
-const MODEL = process.env.OPENAI_MODEL || 'gpt-6.1-terra';
-const KEY = () => process.env.OPENAI_API_KEY || '';
+const MODEL = (process.env.OPENAI_MODEL || '').trim() || 'gpt-6.1-terra';
+const KEY = () => (process.env.OPENAI_API_KEY || '').trim();
 const CODE = () => process.env.HOTSEAT_ACCESS_CODE || '';
 const ready = () => !!KEY() && !!CODE();
 const json = (body,status=200)=>Response.json(body,{status,headers:{'Cache-Control':'no-store'}});
+function describeAIError(e={},status=0,requestId=''){
+ const clean=v=>String(v??'').replace(/sk-[A-Za-z0-9_*-]+/gi,'[redacted key]').replace(/Bearer\s+\S+/gi,'Bearer [redacted]').replace(/[\r\n\t]+/g,' ').slice(0,480);
+ const code=clean(e.code||e.type||''),param=clean(e.param||''),msg=clean(e.message||'');
+ let hint='';
+ if(/insufficient_quota|billing|usage_limit|quota_exceeded/i.test(code+' '+msg))hint='API credit or spending limit reached. Check OpenAI API billing and project limits.';
+ else if(status===429||/rate_limit|rate limit/i.test(code+' '+msg))hint='API rate limit reached. Retry after a short interval.';
+ else if(status===401||/invalid_api_key|authentication/i.test(code))hint='API key rejected. Check OPENAI_API_KEY in Vercel and redeploy.';
+ else if(/model_not_found|model_not_available|unsupported_model/i.test(code)||/model.*(does not exist|not have access|not available)/i.test(msg))hint='The selected model is unavailable to this API project. Check OPENAI_MODEL and project model permissions.';
+ else if(status===403||/permission|access_denied|forbidden|verification/i.test(code+' '+msg))hint='API project permission denied. Check the key permissions, organization verification and model access.';
+ else if(status>=500||/server_error|overloaded|service_unavailable/i.test(code))hint='OpenAI server error. Retry once; if it persists, check OpenAI status.';
+ else if(/unsupported|invalid|missing_required/i.test(code))hint='OpenAI rejected a request parameter. Check the detail below.';
+ else hint='OpenAI request failed.';
+ return [hint,msg&&msg!==hint?msg:'',code?'Code: '+code:'',param?'Parameter: '+param:'',status?'HTTP '+status:'',requestId?'Request ID: '+clean(requestId):''].filter(Boolean).join(' — ');
+}
 export function GET(){return json({available:ready(),protected:!!CODE(),message:ready()?'OpenAI is ready.':'AI is not configured. Set OPENAI_API_KEY and HOTSEAT_ACCESS_CODE on the server.'});}
 const text=(v,n)=>typeof v==='string'?v.slice(0,n):'';
 const docs=v=>Array.isArray(v)?v.slice(0,12).map(x=>({kind:text(x?.kind,50),name:text(x?.name,250),text:text(x?.text,14000)})):[];
@@ -30,11 +44,15 @@ export async function POST(request){
  else if(kind==='feedback'){input={question:text(d.question,3000),postingPoint:text(d.point?.title,300),pointQuote:text(d.point?.quote,1000),timeLimit:Math.min(300,Math.max(30,Number(d.timeLimit)||90)),timeUsed:Math.max(0,Number(d.timeUsed)||0),wordCount:Math.max(0,Number(d.wordCount)||0),speechToTextTranscript:text(d.answer,30000),posting:text(d.posting,16000),documents:docs(d.documents)};if(!input.question||input.speechToTextTranscript.trim().split(/\s+/).length<5)return json({error:'Choose a question and write at least five words.'},400)}
  else input={company:text(d.company,300),role:text(d.role,300),title:text(d.title,300),quote:text(d.quote,1200),research:strings(d.research,12,1000)};
  lastCalls=lastCalls.filter(t=>Date.now()-t<60000);if(lastCalls.length>=12)return json({error:'Too many AI requests. Try again in a minute.'},429);lastCalls.push(Date.now());
- const payload={model:MODEL,max_output_tokens:kind==='analyze'?16000:kind==='dig'?6000:5000,stream:true,store:false,instructions:instructions[kind],input:JSON.stringify(input),reasoning:{effort:'low'},...(kind==='dig'?{tools:[{type:'web_search'}],tool_choice:{type:'web_search'},include:['web_search_call.action.sources']}:{text:{format:{type:'json_object'}}})};
+ const payload={model:MODEL,max_output_tokens:kind==='analyze'?16000:kind==='dig'?6000:5000,stream:true,store:false,instructions:instructions[kind],input:'Return a JSON object for the following source data:\n'+JSON.stringify(input),reasoning:{effort:'low'},...(kind==='dig'?{tools:[{type:'web_search'}],tool_choice:{type:'web_search'},include:['web_search_call.action.sources']}:{text:{format:{type:'json_object'}}})};
  try{
   const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{'Authorization':'Bearer '+KEY(),'content-type':'application/json'},body:JSON.stringify(payload),signal:request.signal,cache:'no-store'});
-  if(!r.ok){const msg=r.status===429?'OpenAI rate limit or usage quota reached. Check API billing and try again.':r.status===401||r.status===403?'OpenAI access declined. Check API key and project permissions.':r.status===400||r.status===404?'OpenAI rejected the request. Check the configured model and tool support.':r.status>=500?'OpenAI is temporarily unavailable. Try again shortly.':'OpenAI could not process the request.';return json({error:msg},r.status===429?429:502)}
+  const requestId=r.headers.get('x-request-id')||'';
+  if(!r.ok){let detail={};try{detail=(await r.json()).error||{}}catch{};const message=describeAIError(detail,r.status,requestId);
+   console.warn('Hot Seat OpenAI HTTP error',{status:r.status,code:detail.code||detail.type||null,param:detail.param||null,requestId,model:MODEL,kind});
+   return json({error:message},r.status===429?429:502);
+  }
   if(!r.body)return json({error:'No stream returned from OpenAI.'},502);
-  return new Response(r.body,{headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no'}});
+  return new Response(r.body,{headers:{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store, no-transform','X-Accel-Buffering':'no','X-OpenAI-Request-ID':requestId}});
  }catch{return json({error:'Could not connect to OpenAI. Please try again.'},502)}
 }
